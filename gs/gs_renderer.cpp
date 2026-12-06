@@ -4406,15 +4406,18 @@ GSRenderer::ScanoutSetup GSRenderer::setup_scanout(const PrivRegisterState &priv
 	const bool anti_blur = info.anti_blur;
 	bool high_resolution_scanout = info.high_resolution_scanout;
 	bool is_interlaced = scanout_is_interlaced(priv, info);
-	bool force_deinterlace = !high_resolution_scanout &&
-	                         (priv.smode2.FFMD && priv.smode2.INT && priv.smode1.CMOD != SMODE1Bits::CMOD_PROGRESSIVE);
+	bool field_toggles = (priv.syncv.VFP & 1) && priv.smode1.CMOD != SMODE1Bits::CMOD_PROGRESSIVE;
+	bool interlaced_sync_without_int = !priv.smode2.INT && field_toggles;
+	bool force_deinterlace = interlaced_sync_without_int ||
+	                         (!high_resolution_scanout &&
+	                          (priv.smode2.FFMD && priv.smode2.INT && priv.smode1.CMOD != SMODE1Bits::CMOD_PROGRESSIVE));
 
 	// FIELD mode.
 	bool alternative_sampling = priv.smode2.INT && !priv.smode2.FFMD;
 
 	// Signals a very rare 240p mode which almost never happens.
 	// For aspect ratio purposes, the height should be doubled.
-	bool double_strike = !priv.smode2.INT && priv.smode1.CMOD != SMODE1Bits::CMOD_PROGRESSIVE;
+	bool double_strike = !priv.smode2.INT && priv.smode1.CMOD != SMODE1Bits::CMOD_PROGRESSIVE && !field_toggles;
 
 	// We have to scan out tightly packed fields or upscaling breaks.
 	if (!force_progressive || priv.extwrite.WRITE ||
