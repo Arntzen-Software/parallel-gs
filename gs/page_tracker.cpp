@@ -432,7 +432,8 @@ bool PageTracker::has_punchthrough_host_write(const PageRect &rect) const
 PageTracker::UploadStrategy
 PageTracker::register_cached_texture(const PageRect *level_rect, uint32_t levels,
                                      uint32_t csa_mask, uint32_t clut_instance,
-                                     Util::Hash hash, Vulkan::ImageHandle image)
+                                     Util::Hash hash, Vulkan::ImageHandle image,
+                                     bool allow_cpu_upload)
 {
 	CachedTexture *handle = cached_texture_pool.allocate(cached_texture_pool);
 	handle->set_hash(hash);
@@ -451,7 +452,8 @@ PageTracker::register_cached_texture(const PageRect *level_rect, uint32_t levels
 	// Only bother trying to optimize small uploads.
 	// There must be no hazards, in the sense that it's safe to just read the CPU VRAM.
 	// In this case we elide the marking of CACHED reads on the pages.
-	bool promote_to_cpu = levels == 1 &&
+	bool promote_to_cpu = allow_cpu_upload &&
+	                      levels == 1 &&
 	                      level_rect[0].page_width == 1 &&
 	                      level_rect[0].page_height == 1 &&
 	                      (has_punchthrough_host_write(level_rect[0]) ||

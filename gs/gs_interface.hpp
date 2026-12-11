@@ -14,6 +14,7 @@
 #include <stddef.h>
 #include <vector>
 #include <type_traits>
+#include <functional>
 
 namespace ParallelGS
 {
@@ -77,7 +78,7 @@ struct PrivRegisterState
 			alignas(16) SMODE1Bits smode1;
 			alignas(16) SMODE2Bits smode2;
 			alignas(16) DummyBits srfsh;
-			alignas(16) DummyBits synch1;
+			alignas(16) SYNCH1Bits synch1;
 			alignas(16) DummyBits synch2;
 			alignas(16) SYNCVBits syncv;
 			alignas(16) DISPFBBits dispfb1;
@@ -171,6 +172,8 @@ struct VSyncInfo
 	// Especially relevant in no-overscan mode.
 	bool crtc_offsets;
 
+	bool fit_display_window;
+
 	// Use MAGH to deduce desired scanout resolution horizontally.
 	// Generally, analog video does not have a fixed horizontal resolution, so we're free to fudge it a bit.
 	// Avoids extra bi-linear blur for 512x448 games, but will interact funny with integer scaling for example.
@@ -192,9 +195,13 @@ struct VSyncInfo
 	// For best results, force_progressive must also be used.
 	bool high_resolution_scanout;
 
+	bool quad_resolution_scanout;
+
 	// If using interlaced, defer any attempt to deinterlace and just return the raw output as-is with phase information.
 	// User is responsible for deinterlacing in whatever way is appropriate.
 	bool skip_deinterlace;
+
+	uint64_t latch_field;
 };
 
 struct GSOptions
@@ -204,6 +211,8 @@ struct GSOptions
 	bool dynamic_super_sampling = false; // If super sampling rate can be toggled in-flight.
 	bool ordered_super_sampling = true; // Prefers ordered grid. Aids debugging.
 	bool super_sampled_textures = false;
+	bool super_sampled_quads = false; // Forces texture supersampling for 2D quads.
+	std::function<void ()> on_compilation_tasks_complete; // Used for saving the pipeline cache early.
 };
 
 // Pragmatic hacks which may or may not be useful.
@@ -255,7 +264,9 @@ public:
 	bool init(Vulkan::Device *device, const GSOptions &options);
 	void reset_context_state();
 
-	void set_super_sampling_rate(SuperSampling super_sampling, bool ordered_grid, bool super_sampled_textures);
+	void set_super_sampling_rate(SuperSampling super_sampling, bool ordered_grid, bool super_sampled_textures,
+	                             bool super_sampled_quads = false);
+	void set_color_depth(ColorDepth mode);
 	void set_debug_mode(const DebugMode &mode);
 	void set_hacks(const Hacks &hacks);
 
@@ -297,6 +308,7 @@ public:
 
 	ScanoutResult vsync(const VSyncInfo &info);
 	bool vsync_can_skip(const VSyncInfo &info) const;
+	void latch_scanout(const VSyncInfo &info, uint64_t field, uint32_t beam_line);
 
 	FlushStats consume_flush_stats();
 	double get_accumulated_timestamps(TimestampType type) const;
@@ -617,6 +629,7 @@ private:
 	uint32_t sampling_rate_x_log2 = 0;
 	uint32_t sampling_rate_y_log2 = 0;
 	bool super_sampled_textures = false;
+	bool super_sampled_quads = false;
 
 	void reset_context_state_registers();
 
@@ -626,6 +639,7 @@ private:
 	void promote_render_pass_to_backbuffer(const RenderPass &rp);
 	void register_backbuffer_promotion_fbp(uint32_t fbp);
 	PromotedBackbuffer *find_promoted_backbuffer(uint32_t fbp);
+	bool find_scanout_promotions(const Vulkan::Image *&promoted1, const Vulkan::Image *&promoted2);
 	void invalidate_promoted_backbuffer(uint32_t fbp);
 
 	SignalInterface *signal_interface = nullptr;

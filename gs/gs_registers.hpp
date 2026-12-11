@@ -735,6 +735,15 @@ struct SMODE2Bits
 	PAD32(32);
 };
 
+struct SYNCH1Bits
+{
+	FIELD32(HFP, 11);
+	FIELD32(HBP, 11);
+	FIELD32(HSEQ, 10);
+	FIELD32(HSVS, 11);
+	FIELD32(HS, 21);
+};
+
 struct SYNCVBits
 {
 	FIELD32(VFP, 10);

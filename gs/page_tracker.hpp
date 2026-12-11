@@ -178,7 +178,8 @@ public:
 	};
 	UploadStrategy register_cached_texture(const PageRect *level_rects, uint32_t num_levels,
 	                                       uint32_t csa_mask, uint32_t clut_instance,
-	                                       Util::Hash hash, Vulkan::ImageHandle image);
+	                                       Util::Hash hash, Vulkan::ImageHandle image,
+	                                       bool allow_cpu_upload);
 
 	void register_short_term_cached_texture(const PageRect *level_rects, uint32_t num_levels, Util::Hash hash);
 

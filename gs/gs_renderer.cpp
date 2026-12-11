@@ -50,6 +50,15 @@ static void insert_label(Vulkan::CommandBuffer &cmd, const char *fmt, Args... ar
 }
 
 template <typename... Args>
+static void insert_label(Vulkan::CommandBuffer *cmd, const char *fmt, Args... args)
+{
+	if (cmd)
+	{
+		insert_label(*cmd, fmt, args...);
+	}
+}
+
+template <typename... Args>
 static void begin_region(Vulkan::CommandBuffer &cmd, const char *fmt, Args... args)
 {
 	char label[256];
@@ -357,6 +366,61 @@ void GSRenderer::set_field_aware_super_sampling(bool enable)
 	field_aware_super_sampling = enable;
 }
 
+void GSRenderer::set_super_sampled_quads(bool enable)
+{
+	super_sampled_quads = enable;
+}
+
+void GSRenderer::set_color_depth(ColorDepth mode)
+{
+	color_depth = mode;
+
+	if (mode != ColorDepth::Force32)
+	{
+		buffers.precision.reset();
+		return;
+	}
+
+	if (buffers.precision || !device)
+	{
+		return;
+	}
+
+	Vulkan::BufferCreateInfo info = {};
+	info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+	info.size = VkDeviceSize(vram_size) * (2 + uint32_t(get_max_supported_super_sampling()));
+	info.domain = Vulkan::BufferDomain::Device;
+	info.misc = Vulkan::BUFFER_MISC_ZERO_INITIALIZE_BIT;
+
+	buffers.precision = device->create_buffer(info);
+	device->set_name(*buffers.precision, "vram-precision");
+}
+
+uint32_t GSRenderer::color_depth_mode_for_psm(uint32_t psm) const
+{
+	if (psm != PSMCT16 && psm != PSMCT16S)
+	{
+		return 0;
+	}
+
+	if (color_depth == ColorDepth::Force32 && !buffers.precision)
+	{
+		return uint32_t(ColorDepth::NoDither);
+	}
+
+	return uint32_t(color_depth);
+}
+
+const Vulkan::Buffer &GSRenderer::get_precision_buffer() const
+{
+	if (buffers.precision)
+	{
+		return *buffers.precision;
+	}
+
+	return *buffers.gpu;
+}
+
 void GSRenderer::init_vram(const GSOptions &options)
 {
 	Vulkan::BufferCreateInfo info = {};
@@ -525,76 +589,57 @@ void GSRenderer::kick_compilation_tasks()
 		cmd->set_specialization_constant_mask(0xff);
 		cmd->enable_subgroup_size_control(true);
 
-		static const struct
+		for (auto &format : formats)
 		{
-			uint32_t lo, hi;
-		} subgroup_configs[] = {
-			{ 6, 6 },
-			{ 4, 6 },
-			{ 3, 6 },
-			{ 2, 6 },
-		};
-
-		for (auto &subgroup_config : subgroup_configs)
-		{
-			if (device->supports_subgroup_size_log2(true, subgroup_config.lo, subgroup_config.hi))
-				cmd->set_subgroup_size_log2(true, subgroup_config.lo, subgroup_config.hi);
-			else
-				continue;
-
-			for (auto &format : formats)
+			for (auto &flags : variant_flags)
 			{
-				for (auto &flags : variant_flags)
+				for (auto &rates : sampling_rates)
 				{
-					for (auto &rates : sampling_rates)
+					// The subgroup config is part of the pipeline hash, so it must match what the shading pass picks.
+					set_ubershader_subgroup_config(*cmd, rates.sample_x, rates.sample_y);
+
+					for (auto &feedback : feedbacks)
 					{
-						for (auto &feedback : feedbacks)
+						if ((flags & VARIANT_FLAG_FEEDBACK_BIT) != 0)
 						{
-							if ((flags & VARIANT_FLAG_FEEDBACK_BIT) != 0)
-							{
-								if (swizzle_compat_key(feedback.feedback_psm) != swizzle_compat_key(format.color_psm))
-									continue;
-							}
-							else if (feedback.feedback_psm != 0 || feedback.feedback_cpsm != 0)
+							if (swizzle_compat_key(feedback.feedback_psm) != swizzle_compat_key(format.color_psm))
 								continue;
+						}
+						else if (feedback.feedback_psm != 0 || feedback.feedback_cpsm != 0)
+							continue;
 
-							cmd->set_specialization_constant(0, rates.sample_x);
-							cmd->set_specialization_constant(1, rates.sample_y);
-							cmd->set_specialization_constant(2, format.color_psm);
-							cmd->set_specialization_constant(3, format.depth_psm);
-							cmd->set_specialization_constant(4, vram_size - 1);
-							cmd->set_specialization_constant(6, feedback.feedback_psm);
-							cmd->set_specialization_constant(7, feedback.feedback_cpsm);
+						cmd->set_specialization_constant(0, rates.sample_x);
+						cmd->set_specialization_constant(1, rates.sample_y);
+						cmd->set_specialization_constant(2, format.color_psm);
+						cmd->set_specialization_constant(3, format.depth_psm);
+						cmd->set_specialization_constant(4, vram_size - 1);
+						cmd->set_specialization_constant(6, feedback.feedback_psm);
+						cmd->set_specialization_constant(7, feedback.feedback_cpsm);
 
-							uint32_t active_flags =
-									flags | (rates.sample_y ? VARIANT_FLAG_HAS_SUPER_SAMPLE_REFERENCE_BIT : 0);
+						uint32_t active_flags =
+								flags | (rates.sample_y ? VARIANT_FLAG_HAS_SUPER_SAMPLE_REFERENCE_BIT : 0);
+						cmd->set_specialization_constant(5, active_flags);
+						cmd->extract_pipeline_state(deferred);
+						tasks.push_back(deferred);
+
+						if (rates.sample_y != 0)
+						{
+							active_flags |= VARIANT_FLAG_HAS_TEXTURE_ARRAY_BIT;
 							cmd->set_specialization_constant(5, active_flags);
 							cmd->extract_pipeline_state(deferred);
 							tasks.push_back(deferred);
+						}
 
-							if (rates.sample_y != 0)
-							{
-								active_flags |= VARIANT_FLAG_HAS_TEXTURE_ARRAY_BIT;
-								cmd->set_specialization_constant(5, active_flags);
-								cmd->extract_pipeline_state(deferred);
-								tasks.push_back(deferred);
-							}
-
-							if (rates.sample_x == 0 && rates.sample_y == 0 && can_potentially_super_sample())
-							{
-								cmd->set_specialization_constant(
-									5, flags | VARIANT_FLAG_HAS_SUPER_SAMPLE_REFERENCE_BIT);
-								cmd->extract_pipeline_state(deferred);
-								tasks.push_back(deferred);
-							}
+						if (rates.sample_x == 0 && rates.sample_y == 0 && can_potentially_super_sample())
+						{
+							cmd->set_specialization_constant(
+								5, flags | VARIANT_FLAG_HAS_SUPER_SAMPLE_REFERENCE_BIT);
+							cmd->extract_pipeline_state(deferred);
+							tasks.push_back(deferred);
 						}
 					}
 				}
 			}
-
-			// If device has wave64, we always use it.
-			if (device->supports_subgroup_size_log2(true, 6, 6))
-				break;
 		}
 
 		device->submit_discard(cmd);
@@ -726,13 +771,14 @@ void GSRenderer::kick_compilation_tasks()
 
 	size_t num_tasks = tasks.size();
 	size_t target_threads = (std::thread::hardware_concurrency() + 1) / 2;
-	size_t tasks_per_thread = num_tasks / target_threads;
+	size_t tasks_per_thread = (num_tasks + target_threads - 1) / target_threads;
+	compilation_tasks_pending = uint32_t(target_threads);
 
 	for (size_t thread_index = 0; thread_index < target_threads; thread_index++)
 	{
 		std::vector<Vulkan::DeferredPipelineCompile> deferred(
-			tasks.data() + thread_index * tasks_per_thread,
-			tasks.data() + std::min<size_t>((thread_index + 1) * tasks_per_thread, tasks.size())
+			tasks.data() + std::min<size_t>(thread_index * tasks_per_thread, num_tasks),
+			tasks.data() + std::min<size_t>((thread_index + 1) * tasks_per_thread, num_tasks)
 		);
 
 		auto async_task = std::async(std::launch::async, [this, moved_tasks = std::move(deferred)]()
@@ -747,6 +793,13 @@ void GSRenderer::kick_compilation_tasks()
 				Vulkan::CommandBuffer::build_compute_pipeline(
 						device, task, Vulkan::CommandBuffer::CompileMode::AsyncThread);
 			}
+
+			// Last thread out notifies, unless we were cancelled.
+			if (compilation_tasks_pending.fetch_sub(1, std::memory_order_acq_rel) == 1 &&
+			    compilation_tasks_active && on_compilation_tasks_complete)
+			{
+				on_compilation_tasks_complete();
+			}
 		});
 
 		compilation_tasks.push_back(std::move(async_task));
@@ -754,7 +807,7 @@ void GSRenderer::kick_compilation_tasks()
 }
 
 GSRenderer::GSRenderer(PageTracker &tracker_)
-	: tracker(tracker_), compilation_tasks_active(false)
+	: tracker(tracker_), compilation_tasks_active(false), compilation_tasks_pending(0)
 {
 	timeline_value = 0;
 	timeline_thread = std::thread([this]() {
@@ -833,6 +886,7 @@ bool GSRenderer::init(Vulkan::Device *device_, const GSOptions &options)
 	buffers = {};
 	device = device_;
 	vram_size = options.vram_size;
+	on_compilation_tasks_complete = options.on_compilation_tasks_complete;
 	next_clut_instance = 0;
 	base_clut_instance = 0;
 
@@ -878,6 +932,9 @@ bool GSRenderer::init(Vulkan::Device *device_, const GSOptions &options)
 
 void GSRenderer::check_flush_stats()
 {
+	if (pending_copies.size() >= MaxPendingCopiesWithoutFlush || stats.num_copy_threads >= MaxPendingCopyThreads)
+		flush_transfer();
+
 	// Make sure that we flush as soon as there is a reasonable amount of work in flight.
 	// We also want to keep memory usage under control. We have to garbage collect memory.
 
@@ -901,11 +958,6 @@ void GSRenderer::check_flush_stats()
 		LOGI("  %u copy barriers\n", stats.num_copy_barriers);
 #endif
 		tracker.mark_memory_pressure();
-	}
-	else if (pending_copies.size() >= MaxPendingCopiesWithoutFlush || stats.num_copy_threads >= MaxPendingCopyThreads)
-	{
-		// Deal with soft limits. We have to flush since our algorithms need it, not because of pressure.
-		flush_transfer();
 	}
 }
 
@@ -1706,6 +1758,7 @@ void GSRenderer::bind_frame_resources(const RenderPass &rp)
 	cmd.set_sampler(0, BINDING_SAMPLER_LINEAR, Vulkan::StockSampler::LinearWrap);
 
 	cmd.set_storage_buffer(0, BINDING_VRAM, *buffers.gpu);
+	cmd.set_storage_buffer(0, BINDING_VRAM_PRECISION, get_precision_buffer());
 
 	triangle_setup_cmd->set_buffer_view(0, BINDING_FIXED_RCP_LUT, *buffers.fixed_rcp_lut_view);
 	triangle_setup_cmd->set_buffer_view(0, BINDING_FLOAT_RCP_LUT, *buffers.float_rcp_lut_view);
@@ -2008,12 +2061,13 @@ void GSRenderer::dispatch_triangle_setup(Vulkan::CommandBuffer &cmd, const Rende
 	cmd.push_constants(&push, 0, sizeof(push));
 
 	cmd.set_program(shaders.triangle_setup);
-	cmd.set_specialization_constant_mask(0xf);
+	cmd.set_specialization_constant_mask(0x1f);
 	cmd.set_specialization_constant(0, sampling_rate_x_log2);
 	cmd.set_specialization_constant(1, sampling_rate_y_log2);
 	cmd.set_specialization_constant(2, bound_texture_has_array);
 
 	cmd.set_specialization_constant(3, bound_texture_has_array && allow_field_render);
+	cmd.set_specialization_constant(4, uint32_t(super_sampled_quads));
 
 	Vulkan::QueryPoolHandle start_ts, end_ts;
 	if (enable_timestamps)
@@ -2089,6 +2143,18 @@ void GSRenderer::dispatch_single_sample_heuristic(Vulkan::CommandBuffer &cmd, co
 	}
 
 	cmd.set_specialization_constant_mask(0);
+}
+
+void GSRenderer::set_ubershader_subgroup_config(Vulkan::CommandBuffer &cmd, uint32_t sampling_rate_x_log2,
+                                                uint32_t sampling_rate_y_log2) const
+{
+	uint32_t minimum_subgroup_size_log2 = sampling_rate_x_log2 + sampling_rate_y_log2;
+
+	// Prefer Wave64 if we can get away with it.
+	if (device->supports_subgroup_size_log2(true, 6, 6))
+		cmd.set_subgroup_size_log2(true, 6, 6);
+	else if (device->supports_subgroup_size_log2(true, minimum_subgroup_size_log2, 6))
+		cmd.set_subgroup_size_log2(true, minimum_subgroup_size_log2, 6);
 }
 
 void GSRenderer::set_hierarchical_binning_subgroup_config(Vulkan::CommandBuffer &cmd, uint32_t hier_factor) const
@@ -2554,13 +2620,7 @@ void GSRenderer::dispatch_shading(Vulkan::CommandBuffer &cmd, const RenderPass &
 
 	cmd.enable_subgroup_size_control(true);
 
-	uint32_t minimum_subgroup_size_log2 = inst.sampling_rate_x_log2 + inst.sampling_rate_y_log2;
-
-	// Prefer Wave64 if we can get away with it.
-	if (device->supports_subgroup_size_log2(true, 6, 6))
-		cmd.set_subgroup_size_log2(true, 6, 6);
-	else if (device->supports_subgroup_size_log2(true, minimum_subgroup_size_log2, 6))
-		cmd.set_subgroup_size_log2(true, minimum_subgroup_size_log2, 6);
+	set_ubershader_subgroup_config(cmd, inst.sampling_rate_x_log2, inst.sampling_rate_y_log2);
 
 	uint32_t color_psm = inst.fb.frame.desc.PSM;
 	uint32_t depth_psm = inst.fb.z.desc.PSM | ZBUFBits::PSM_MSB;
@@ -2583,6 +2643,20 @@ void GSRenderer::dispatch_shading(Vulkan::CommandBuffer &cmd, const RenderPass &
 	cmd.set_specialization_constant(4, vram_size - 1);
 
 	uint32_t variant_flags = 0;
+
+	switch (ColorDepth(color_depth_mode_for_psm(color_psm)))
+	{
+	case ColorDepth::NoDither:
+		variant_flags |= VARIANT_FLAG_NO_DITHER_BIT;
+		break;
+
+	case ColorDepth::Force32:
+		variant_flags |= VARIANT_FLAG_HIGH_PRECISION_BIT;
+		break;
+
+	default:
+		break;
+	}
 
 	bool fb_z_alias = inst.z_sensitive && inst.fb.frame.desc.FBP == inst.fb.z.desc.ZBP;
 	uint32_t first_primitive_index_z_sensitive = UINT32_MAX;
@@ -3534,6 +3608,7 @@ void GSRenderer::upload_texture(const TextureUpload &upload)
 	else
 		cmd.set_storage_buffer(0, 0, *buffers.gpu);
 	cmd.set_storage_buffer(0, BINDING_CLUT, *buffers.clut);
+	cmd.set_storage_buffer(0, BINDING_VRAM_PRECISION, get_precision_buffer());
 
 	if (upload.desc.samples > 1 && scratch.buffer)
 	{
@@ -3600,10 +3675,19 @@ void GSRenderer::upload_texture(const TextureUpload &upload)
 		{ uint32_t(desc.miptbp4_6.desc.TBP3), uint32_t(desc.miptbp4_6.desc.TBW3) },
 	};
 
-	cmd.set_specialization_constant_mask(0xf);
+	bool high_precision_upload =
+		!scratch.buffer &&
+		color_depth_mode_for_psm(uint32_t(desc.tex0.desc.PSM)) == uint32_t(ColorDepth::Force32);
+
+	cmd.set_specialization_constant_mask(high_precision_upload ? 0x1f : 0xf);
 	cmd.set_specialization_constant(0, uint32_t(desc.tex0.desc.PSM));
 	cmd.set_specialization_constant(2, uint32_t(desc.tex0.desc.CPSM));
 	cmd.set_specialization_constant(3, bool(upload.indirection.buffer));
+
+	if (high_precision_upload)
+	{
+		cmd.set_specialization_constant(4, true);
+	}
 
 	// Makes it feasible to handle REGION_CLAMP where we only access one page, but at an offset.
 	if (scratch.buffer)
@@ -4128,38 +4212,86 @@ void GSRenderer::transfer_overlap_barrier()
 
 void GSRenderer::sample_crtc_circuit(Vulkan::CommandBuffer &cmd, const Vulkan::Image &img, const DISPFBBits &dispfb,
                                      const SamplingRect &rect, uint32_t super_samples,
-                                     const Vulkan::Image *promoted)
+                                     uint32_t scanout_scale_log2, const Vulkan::Image *promoted,
+                                     uint32_t row_begin, uint32_t row_end)
 {
-	cmd.image_barrier(img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
-	                  0, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+	if (row_begin)
+	{
+		if (row_end <= row_begin)
+		{
+			return;
+		}
+
+		cmd.image_barrier(img, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+		                  VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+		                  VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+		                  VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT);
+	}
+	else
+	{
+		cmd.image_barrier(img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+		                  0, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+	}
 
 	Vulkan::RenderPassInfo rp_info;
 	rp_info.num_color_attachments = 1;
 	rp_info.color_attachments[0] = &img.get_view();
 	rp_info.store_attachments = 1u << 0;
-	if (memcmp(&rect.valid_extent, &rect.image_extent, sizeof(VkExtent2D)) != 0)
+
+	if (row_begin)
+	{
+		rp_info.load_attachments = 1u << 0;
+	}
+	else if (memcmp(&rect.valid_extent, &rect.image_extent, sizeof(VkExtent2D)) != 0 ||
+	         row_end < rect.valid_extent.height)
+	{
 		rp_info.clear_attachments = 1u << 0;
+	}
+
 	cmd.begin_render_pass(rp_info);
 
 	cmd.set_opaque_sprite_state();
 	cmd.set_program(sample_quad[promoted ? 1 : 0]);
 	if (promoted)
-		cmd.set_texture(0, 0, promoted->get_view());
-	else
-		cmd.set_storage_buffer(0, 0, *buffers.gpu);
-
-	auto valid_extent = rect.valid_extent;
-	if (super_samples > 1)
 	{
-		valid_extent.width *= 2;
-		valid_extent.height *= 2;
+		cmd.set_texture(0, 0, promoted->get_view());
 	}
-	cmd.set_scissor({{ 0, 0 }, valid_extent });
+	else
+	{
+		cmd.set_storage_buffer(0, 0, *buffers.gpu);
+		cmd.set_storage_buffer(0, BINDING_VRAM_PRECISION, get_precision_buffer());
+	}
 
-	cmd.set_specialization_constant_mask(0x7);
+	row_end = std::min<uint32_t>(row_end, rect.valid_extent.height);
+
+	if (row_end <= row_begin)
+	{
+		cmd.end_render_pass();
+		return;
+	}
+
+	uint32_t row_scale_log2 = super_samples > 1 ? scanout_scale_log2 : 0;
+
+	VkRect2D scissor = {};
+	scissor.offset.y = int32_t(row_begin << row_scale_log2);
+	scissor.extent.width = rect.valid_extent.width << row_scale_log2;
+	scissor.extent.height = (row_end - row_begin) << row_scale_log2;
+
+	cmd.set_scissor(scissor);
+
+	bool high_precision_scanout =
+		!promoted && color_depth_mode_for_psm(uint32_t(dispfb.PSM)) == uint32_t(ColorDepth::Force32);
+
+	cmd.set_specialization_constant_mask(high_precision_scanout ? 0x1f : 0xf);
 	cmd.set_specialization_constant(0, uint32_t(dispfb.PSM));
 	cmd.set_specialization_constant(1, vram_size - 1);
 	cmd.set_specialization_constant(2, super_samples);
+	cmd.set_specialization_constant(3, scanout_scale_log2);
+
+	if (high_precision_scanout)
+	{
+		cmd.set_specialization_constant(4, true);
+	}
 
 	struct Registers
 	{
@@ -4260,29 +4392,12 @@ bool GSRenderer::vsync_can_skip(const PrivRegisterState &priv, const VSyncInfo &
 	return !scanout_is_interlaced(priv, info);
 }
 
-ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &info,
-                                uint32_t sampling_rate_x_log2, uint32_t sampling_rate_y_log2,
-                                const Vulkan::Image *promoted1, const Vulkan::Image *promoted2)
+GSRenderer::ScanoutSetup GSRenderer::setup_scanout(const PrivRegisterState &priv, const VSyncInfo &info,
+                                                  uint32_t sampling_rate_x_log2, uint32_t sampling_rate_y_log2,
+                                                  const Vulkan::Image *promoted1, const Vulkan::Image *promoted2,
+                                                  Vulkan::CommandBuffer *cmd)
 {
-	if (!device)
-		return {};
-
-	// Assume that all pending operations have been flushed.
-	ensure_command_buffer(direct_cmd, Vulkan::CommandBuffer::Type::Generic);
-	auto &cmd = *direct_cmd;
-
-	Vulkan::QueryPoolHandle cpu_start_ts;
-	if (enable_timestamps)
-		cpu_start_ts = device->write_calibrated_timestamp();
-
-	cmd.begin_region("vsync");
-
-	auto image_info = Vulkan::ImageCreateInfo::immutable_2d_image(1, 1, VK_FORMAT_R8G8B8A8_UNORM);
-	image_info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
-	image_info.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-	image_info.misc |= Vulkan::IMAGE_MISC_MUTABLE_SRGB_BIT;
-
-	Vulkan::ImageHandle circuit1, circuit2;
+	ScanoutSetup setup = {};
 
 	const bool force_progressive = info.force_progressive;
 	// True to include the overscan area.
@@ -4291,15 +4406,18 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
 	const bool anti_blur = info.anti_blur;
 	bool high_resolution_scanout = info.high_resolution_scanout;
 	bool is_interlaced = scanout_is_interlaced(priv, info);
-	bool force_deinterlace = !high_resolution_scanout &&
-	                         (priv.smode2.FFMD && priv.smode2.INT && priv.smode1.CMOD != SMODE1Bits::CMOD_PROGRESSIVE);
+	bool field_toggles = (priv.syncv.VFP & 1) && priv.smode1.CMOD != SMODE1Bits::CMOD_PROGRESSIVE;
+	bool interlaced_sync_without_int = !priv.smode2.INT && field_toggles;
+	bool force_deinterlace = interlaced_sync_without_int ||
+	                         (!high_resolution_scanout &&
+	                          (priv.smode2.FFMD && priv.smode2.INT && priv.smode1.CMOD != SMODE1Bits::CMOD_PROGRESSIVE));
 
 	// FIELD mode.
 	bool alternative_sampling = priv.smode2.INT && !priv.smode2.FFMD;
 
 	// Signals a very rare 240p mode which almost never happens.
 	// For aspect ratio purposes, the height should be doubled.
-	bool double_strike = !priv.smode2.INT && priv.smode1.CMOD != SMODE1Bits::CMOD_PROGRESSIVE;
+	bool double_strike = !priv.smode2.INT && priv.smode1.CMOD != SMODE1Bits::CMOD_PROGRESSIVE && !field_toggles;
 
 	// We have to scan out tightly packed fields or upscaling breaks.
 	if (!force_progressive || priv.extwrite.WRITE ||
@@ -4319,6 +4437,15 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
 	if (high_resolution_scanout)
 		super_samples = 1 << (sampling_rate_x_log2 + sampling_rate_y_log2);
 
+	uint32_t scanout_scale_log2 = 0;
+
+	if (high_resolution_scanout)
+	{
+		bool ordered_16x = sampling_rate_x_log2 == 2 && sampling_rate_y_log2 == 2;
+
+		scanout_scale_log2 = (info.quad_resolution_scanout && ordered_16x) ? 2 : 1;
+	}
+
 	if (promoted1 && promoted1->get_create_info().layers < super_samples)
 		promoted1 = nullptr;
 	if (promoted2 && promoted2->get_create_info().layers < super_samples)
@@ -4331,7 +4458,28 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
 	uint32_t mode_width = 0;
 	uint32_t mode_height = 0;
 
-	if ((priv.smode1.CMOD == SMODE1Bits::CMOD_NTSC ||
+	if (priv.smode1.CMOD == SMODE1Bits::CMOD_PROGRESSIVE && !priv.smode2.INT &&
+	    priv.smode1.LC == SMODE1Bits::LC_ANALOG && priv.syncv.VDP > 480)
+	{
+		if (overscan)
+		{
+			mode_width = 720;
+			mode_height = 584;
+			scan_offset_x = 132;
+			scan_offset_y = 40;
+		}
+		else
+		{
+			mode_width = 640;
+			mode_height = 512;
+			scan_offset_x = 172;
+			scan_offset_y = 75;
+		}
+
+		clock_divider = SMODE1Bits::CLOCK_DIVIDER_COMPONENT;
+		insert_label(cmd, "576p");
+	}
+	else if ((priv.smode1.CMOD == SMODE1Bits::CMOD_NTSC ||
 	     (priv.smode1.CMOD == SMODE1Bits::CMOD_PROGRESSIVE && !priv.smode2.INT)) &&
 	    priv.smode1.LC == SMODE1Bits::LC_ANALOG)
 	{
@@ -4413,7 +4561,7 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
 			insert_label(cmd, "HDTV 720p", info.phase);
 		}
 
-		if (!is_interlaced && !double_strike && !force_deinterlace)
+		if (priv.smode2.INT && !is_interlaced && !force_deinterlace)
 		{
 			mode_height *= 2;
 			scan_offset_y *= 2;
@@ -4425,6 +4573,7 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
 		high_resolution_scanout = false;
 		field_aware_rendering = false;
 		super_samples = 1;
+		scanout_scale_log2 = 0;
 	}
 	else if (priv.smode1.CMOD == SMODE1Bits::CMOD_PROGRESSIVE && priv.smode1.LC == SMODE1Bits::LC_VGA)
 	{
@@ -4447,7 +4596,7 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
 		insert_label(cmd, "VGA 640x480");
 		clock_divider = SMODE1Bits::CLOCK_DIVIDER_COMPONENT;
 	}
-	else if (priv.smode1.LC == SMODE1Bits::LC_UNKNOWN_29)
+	else if (priv.smode1.LC == SMODE1Bits::LC_UNKNOWN_29 && priv.smode1.SPML == SMODE1Bits::CLOCK_DIVIDER_COMPOSITE)
 	{
 		// A random dump used this and I have no idea ...
 		mode_width = 640;
@@ -4457,12 +4606,57 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
 		insert_label(cmd, "Weird undocumented 640x480");
 		clock_divider = SMODE1Bits::CLOCK_DIVIDER_COMPOSITE;
 	}
+	else if (priv.smode1.CMOD == SMODE1Bits::CMOD_PROGRESSIVE && priv.syncv.VDP)
+	{
+		mode_height = priv.syncv.VDP;
+		mode_width = mode_height == 1024 ? 1280 : mode_height * 4 / 3;
+		clock_divider = std::max<uint32_t>(priv.smode1.SPML, 1);
+		scan_offset_x = int(priv.synch1.HS + priv.synch1.HBP) / int(clock_divider);
+		scan_offset_y = int(priv.syncv.VS + priv.syncv.VBP) - 1;
+		insert_label(cmd, "VESA %u x %u", mode_width, mode_height);
+	}
 	else
 	{
-		LOGW("Unknown video format.\n");
-		cmd.end_region();
-		flush_submit(0);
-		return {};
+		if (cmd)
+		{
+			LOGW("Unknown video format. cmod=%d lc=%d\n", priv.smode1.CMOD, priv.smode1.LC);
+		}
+
+		return setup;
+	}
+
+	if (info.fit_display_window && (priv.pmode.EN1 || priv.pmode.EN2))
+	{
+		int x0 = INT32_MAX, y0 = INT32_MAX, x1 = INT32_MIN, y1 = INT32_MIN;
+
+		const auto add_window = [&](const DISPLAYBits &display) {
+			int x = int(display.DX + clock_divider / 2) / int(clock_divider);
+			int y = int(display.DY) >> int(is_interlaced);
+			int w = int(display.DW + 1) / int(clock_divider);
+			int h = int(display.DH + 1 + int(is_interlaced)) >> int(is_interlaced);
+
+			if (!is_interlaced)
+				h = (h + 1) & ~1;
+
+			x0 = std::min(x0, x);
+			y0 = std::min(y0, y);
+			x1 = std::max(x1, x + w);
+			y1 = std::max(y1, y + h);
+		};
+
+		if (priv.pmode.EN1)
+			add_window(priv.display1);
+		if (priv.pmode.EN2)
+			add_window(priv.display2);
+
+		if (x1 > x0 && y1 > y0)
+		{
+			scan_offset_x = x0;
+			scan_offset_y = y0;
+			mode_width = uint32_t(x1 - x0);
+			mode_height = uint32_t(y1 - y0);
+			insert_label(cmd, "Display window %u x %u", mode_width, mode_height);
+		}
 	}
 
 	// It's possible the input had higher resolution.
@@ -4471,6 +4665,357 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
 		mode_height = std::max<uint32_t>(mode_height, promoted1->get_height());
 	if (promoted2)
 		mode_height = std::max<uint32_t>(mode_height, promoted2->get_height());
+
+
+	if (alternative_sampling && !force_progressive)
+	{
+		// Full-height input, but CRTC can only sample half the lines.
+		// Some games seem to blend two layers with DY = 0 and DY = 1,
+		// meaning they will effectively blend line 0 and 1 in phase 0 and line 1 and 2 in phase 1.
+		// Seems like a reasonable way to do it?
+		// Seems like PCSX2 tries really hard to promote this style to progressive scan.
+		// Can always revisit later.
+		phase = info.phase;
+	}
+
+	bool EN1 = priv.pmode.EN1;
+	bool EN2 = priv.pmode.EN2;
+	uint32_t MMOD = priv.pmode.MMOD;
+	uint32_t ALP = priv.pmode.ALP;
+	uint32_t SLBG = priv.pmode.SLBG;
+
+	if (EN1 && EN2 && anti_blur)
+	{
+		if (priv.dispfb1.FBP == priv.dispfb2.FBP &&
+		    priv.dispfb1.PSM == priv.dispfb2.PSM &&
+		    priv.dispfb1.FBW == priv.dispfb2.FBW &&
+		    priv.dispfb1.DBX == priv.dispfb2.DBX &&
+		    priv.display1.MAGH == priv.display2.MAGH &&
+		    priv.display1.MAGV == priv.display2.MAGV)
+		{
+			// Games tend to either offset DY by 1, or DBY by one. Detect various cases and disable.
+			if (MMOD == PMODEBits::MMOD_ALPHA_ALP &&
+				priv.display1.DY == priv.display2.DY &&
+				priv.dispfb1.DBY == priv.dispfb2.DBY &&
+				priv.dispfb1.DBX == priv.dispfb2.DBX &&
+				priv.display1.DX != priv.display2.DX &&
+				std::abs(int(priv.display1.DX) - int(priv.display2.DX)) < 2 * (priv.display1.MAGH + 1))
+			{
+				// Odd-ball case where game is blurring in X direction for no good reason.
+				EN2 = false;
+				ALP = 0xff;
+				MMOD = PMODEBits::MMOD_ALPHA_ALP;
+				insert_label(cmd, "Anti-blur, force layer 0");
+			}
+			else if (alternative_sampling && priv.display1.DY == priv.display2.DY)
+			{
+				if (priv.dispfb1.DBY + 1 == priv.dispfb2.DBY)
+				{
+					EN2 = false;
+					ALP = 0xff;
+					MMOD = PMODEBits::MMOD_ALPHA_ALP;
+					insert_label(cmd, "Anti-blur, force layer 0");
+				}
+				else if (priv.dispfb1.DBY == priv.dispfb2.DBY + 1)
+				{
+					EN1 = false;
+					SLBG = PMODEBits::SLBG_ALPHA_BLEND_CIRCUIT2;
+					insert_label(cmd, "Anti-blur, force layer 1");
+				}
+			}
+			else if (alternative_sampling && priv.dispfb1.DBY == priv.dispfb2.DBY)
+			{
+				if (priv.display1.DY + 1 == priv.display2.DY)
+				{
+					EN2 = false;
+					ALP = 0xff;
+					MMOD = PMODEBits::MMOD_ALPHA_ALP;
+					insert_label(cmd, "Anti-blur, force layer 0");
+				}
+				else if (priv.display1.DY == priv.display2.DY + 1)
+				{
+					EN1 = false;
+					SLBG = PMODEBits::SLBG_ALPHA_BLEND_CIRCUIT2;
+					insert_label(cmd, "Anti-blur, force layer 1");
+				}
+			}
+		}
+	}
+
+	setup.valid = true;
+	setup.high_resolution_scanout = high_resolution_scanout;
+	setup.field_aware_rendering = field_aware_rendering;
+	setup.is_interlaced = is_interlaced;
+	setup.force_deinterlace = force_deinterlace;
+	setup.alternative_sampling = alternative_sampling;
+	setup.double_strike = double_strike;
+	setup.super_samples = super_samples;
+	setup.scanout_scale_log2 = scanout_scale_log2;
+	setup.phase = phase;
+	setup.clock_divider = clock_divider;
+	setup.scan_offset_x = scan_offset_x;
+	setup.scan_offset_y = scan_offset_y;
+	setup.mode_width = mode_width;
+	setup.mode_height = mode_height;
+	setup.EN1 = EN1;
+	setup.EN2 = EN2;
+	setup.MMOD = MMOD;
+	setup.ALP = ALP;
+	setup.SLBG = SLBG;
+	setup.promoted1 = promoted1;
+	setup.promoted2 = promoted2;
+
+	return setup;
+}
+
+bool GSRenderer::scanout_latch_matches(const ScanoutLatch &latch, const DISPFBBits &dispfb,
+                                       const DISPLAYBits &display, const SamplingRect &rect,
+                                       uint32_t super_samples, uint32_t scanout_scale_log2)
+{
+	if (!latch.image)
+	{
+		return false;
+	}
+
+	if (memcmp(&latch.dispfb, &dispfb, sizeof(dispfb)) != 0)
+	{
+		return false;
+	}
+
+	if (memcmp(&latch.display, &display, sizeof(display)) != 0)
+	{
+		return false;
+	}
+
+	if (memcmp(&latch.rect, &rect, sizeof(rect)) != 0)
+	{
+		return false;
+	}
+
+	return latch.super_samples == super_samples && latch.scanout_scale_log2 == scanout_scale_log2;
+}
+
+uint32_t GSRenderer::compute_latched_rows(const PrivRegisterState &priv, const ScanoutSetup &setup,
+                                          const DISPLAYBits &display, const SamplingRect &rect,
+                                          uint32_t beam_line)
+{
+	int magv = int(display.MAGV + 1);
+	int beam = int(beam_line);
+	int top = int(display.DY);
+
+	if (setup.is_interlaced)
+	{
+		top = int(display.DY + rect.phase_offset) >> 1;
+	}
+	else if (priv.smode2.INT)
+	{
+		beam *= 2;
+	}
+
+	if (beam <= top)
+	{
+		return 0;
+	}
+
+	uint32_t rows = uint32_t((beam - top + magv - 1) / magv);
+
+	return std::min<uint32_t>(rows, rect.valid_extent.height);
+}
+
+Vulkan::ImageHandle GSRenderer::acquire_circuit(Vulkan::CommandBuffer &cmd, uint32_t index,
+                                                const Vulkan::ImageCreateInfo &image_info,
+                                                const DISPFBBits &dispfb, const DISPLAYBits &display,
+                                                const SamplingRect &rect, const ScanoutSetup &setup,
+                                                const Vulkan::Image *promoted, uint64_t field)
+{
+	auto &latch = scanout_latches[index];
+
+	bool use_latch = field && !promoted && latch.field == field &&
+	                 scanout_latch_matches(latch, dispfb, display, rect,
+	                                       setup.super_samples, setup.scanout_scale_log2);
+
+	if (!use_latch)
+	{
+		auto image = device->create_image(image_info);
+
+		sample_crtc_circuit(cmd, *image, dispfb, rect, setup.super_samples, setup.scanout_scale_log2,
+		                    promoted, 0, rect.valid_extent.height);
+
+		return image;
+	}
+
+	auto image = std::move(latch.image);
+
+	sample_crtc_circuit(cmd, *image, dispfb, rect, setup.super_samples, setup.scanout_scale_log2,
+	                    nullptr, latch.rows, rect.valid_extent.height);
+
+	latch = {};
+
+	return image;
+}
+
+void GSRenderer::latch_scanout(const PrivRegisterState &priv, const VSyncInfo &info,
+                               uint32_t sampling_rate_x_log2, uint32_t sampling_rate_y_log2,
+                               const Vulkan::Image *promoted1, const Vulkan::Image *promoted2,
+                               uint64_t field, uint32_t beam_line)
+{
+	if (!device || !field)
+	{
+		return;
+	}
+
+	auto setup = setup_scanout(priv, info, sampling_rate_x_log2, sampling_rate_y_log2,
+	                           promoted1, promoted2, nullptr);
+
+	if (!setup.valid)
+	{
+		return;
+	}
+
+	const bool enabled[2] = { setup.EN1, setup.EN2 };
+	const DISPFBBits *dispfbs[2] = { &priv.dispfb1, &priv.dispfb2 };
+	const DISPLAYBits *displays[2] = { &priv.display1, &priv.display2 };
+	const Vulkan::Image *promoted[2] = { setup.promoted1, setup.promoted2 };
+
+	auto image_info = Vulkan::ImageCreateInfo::immutable_2d_image(1, 1, VK_FORMAT_R8G8B8A8_UNORM);
+	image_info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+	image_info.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+	image_info.misc |= Vulkan::IMAGE_MISC_MUTABLE_SRGB_BIT;
+
+	bool sampled = false;
+
+	for (uint32_t i = 0; i < 2; i++)
+	{
+		auto &latch = scanout_latches[i];
+
+		if (!enabled[i] || promoted[i])
+		{
+			continue;
+		}
+
+		auto rect = compute_circuit_rect(priv, setup.phase, *displays[i], info.force_progressive, nullptr);
+
+		if (!rect.image_extent.width || !rect.image_extent.height)
+		{
+			continue;
+		}
+
+		uint32_t rows = compute_latched_rows(priv, setup, *displays[i], rect, beam_line);
+
+		if (!rows)
+		{
+			continue;
+		}
+
+		bool matches = latch.field == field &&
+		               scanout_latch_matches(latch, *dispfbs[i], *displays[i], rect,
+		                                     setup.super_samples, setup.scanout_scale_log2);
+
+		if (!matches)
+		{
+			image_info.width = rect.image_extent.width << setup.scanout_scale_log2;
+			image_info.height = rect.image_extent.height << setup.scanout_scale_log2;
+
+			latch = {};
+			latch.image = device->create_image(image_info);
+			latch.field = field;
+			latch.dispfb = *dispfbs[i];
+			latch.display = *displays[i];
+			latch.rect = rect;
+			latch.super_samples = setup.super_samples;
+			latch.scanout_scale_log2 = setup.scanout_scale_log2;
+			latch.rows = 0;
+
+			device->set_name(*latch.image, i ? "LatchedCircuit2" : "LatchedCircuit1");
+		}
+
+		if (rows <= latch.rows)
+		{
+			continue;
+		}
+
+		if (!sampled)
+		{
+			ensure_command_buffer(direct_cmd, Vulkan::CommandBuffer::Type::Generic);
+			direct_cmd->begin_region("latch-scanout");
+		}
+
+		sample_crtc_circuit(*direct_cmd, *latch.image, *dispfbs[i], rect,
+		                    setup.super_samples, setup.scanout_scale_log2, nullptr,
+		                    latch.rows, rows);
+
+		latch.rows = rows;
+		sampled = true;
+	}
+
+	if (!sampled)
+	{
+		return;
+	}
+
+	direct_cmd->barrier(VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+	                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, 0);
+
+	direct_cmd->end_region();
+
+	flush_submit(0);
+}
+
+ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &info,
+                                uint32_t sampling_rate_x_log2, uint32_t sampling_rate_y_log2,
+                                const Vulkan::Image *promoted1, const Vulkan::Image *promoted2)
+{
+	if (!device)
+		return {};
+
+	// Assume that all pending operations have been flushed.
+	ensure_command_buffer(direct_cmd, Vulkan::CommandBuffer::Type::Generic);
+	auto &cmd = *direct_cmd;
+
+	Vulkan::QueryPoolHandle cpu_start_ts;
+	if (enable_timestamps)
+		cpu_start_ts = device->write_calibrated_timestamp();
+
+	cmd.begin_region("vsync");
+
+	auto image_info = Vulkan::ImageCreateInfo::immutable_2d_image(1, 1, VK_FORMAT_R8G8B8A8_UNORM);
+	image_info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+	image_info.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+	image_info.misc |= Vulkan::IMAGE_MISC_MUTABLE_SRGB_BIT;
+
+	Vulkan::ImageHandle circuit1, circuit2;
+
+	auto setup = setup_scanout(priv, info, sampling_rate_x_log2, sampling_rate_y_log2, promoted1, promoted2, &cmd);
+
+	if (!setup.valid)
+	{
+		cmd.end_region();
+		flush_submit(0);
+		return {};
+	}
+
+	const bool force_progressive = info.force_progressive;
+	bool high_resolution_scanout = setup.high_resolution_scanout;
+	bool field_aware_rendering = setup.field_aware_rendering;
+	bool is_interlaced = setup.is_interlaced;
+	bool force_deinterlace = setup.force_deinterlace;
+	bool alternative_sampling = setup.alternative_sampling;
+	bool double_strike = setup.double_strike;
+	uint32_t super_samples = setup.super_samples;
+	uint32_t scanout_scale_log2 = setup.scanout_scale_log2;
+	uint32_t phase = setup.phase;
+	uint32_t clock_divider = setup.clock_divider;
+	int scan_offset_x = setup.scan_offset_x;
+	int scan_offset_y = setup.scan_offset_y;
+	uint32_t mode_width = setup.mode_width;
+	uint32_t mode_height = setup.mode_height;
+	bool EN1 = setup.EN1;
+	bool EN2 = setup.EN2;
+	uint32_t MMOD = setup.MMOD;
+	uint32_t ALP = setup.ALP;
+	uint32_t SLBG = setup.SLBG;
+	promoted1 = setup.promoted1;
+	promoted2 = setup.promoted2;
 
 	if (device->consumes_debug_markers())
 	{
@@ -4543,84 +5088,10 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
 		             priv.extdata.WW, priv.extdata.WH);
 	}
 
-	if (alternative_sampling && !force_progressive)
-	{
-		// Full-height input, but CRTC can only sample half the lines.
-		// Some games seem to blend two layers with DY = 0 and DY = 1,
-		// meaning they will effectively blend line 0 and 1 in phase 0 and line 1 and 2 in phase 1.
-		// Seems like a reasonable way to do it?
-		// Seems like PCSX2 tries really hard to promote this style to progressive scan.
-		// Can always revisit later.
-		phase = info.phase;
-	}
-
-	bool EN1 = priv.pmode.EN1;
-	bool EN2 = priv.pmode.EN2;
-	uint32_t MMOD = priv.pmode.MMOD;
-	uint32_t ALP = priv.pmode.ALP;
-	uint32_t SLBG = priv.pmode.SLBG;
 	VkOffset2D crtc_shift = { INT32_MAX, INT32_MAX };
 	VkRect2D crtc_rects[2] = {};
 	bool skip_shift_x = false;
 	bool skip_shift_y = false;
-
-	if (EN1 && EN2 && anti_blur)
-	{
-		if (priv.dispfb1.FBP == priv.dispfb2.FBP &&
-		    priv.dispfb1.PSM == priv.dispfb2.PSM &&
-		    priv.dispfb1.FBW == priv.dispfb2.FBW &&
-		    priv.dispfb1.DBX == priv.dispfb2.DBX &&
-		    priv.display1.MAGH == priv.display2.MAGH &&
-		    priv.display1.MAGV == priv.display2.MAGV)
-		{
-			// Games tend to either offset DY by 1, or DBY by one. Detect various cases and disable.
-			if (MMOD == PMODEBits::MMOD_ALPHA_ALP &&
-				priv.display1.DY == priv.display2.DY &&
-				priv.dispfb1.DBY == priv.dispfb2.DBY &&
-				priv.dispfb1.DBX == priv.dispfb2.DBX &&
-				priv.display1.DX != priv.display2.DX &&
-				std::abs(int(priv.display1.DX) - int(priv.display2.DX)) < 2 * (priv.display1.MAGH + 1))
-			{
-				// Odd-ball case where game is blurring in X direction for no good reason.
-				EN2 = false;
-				ALP = 0xff;
-				MMOD = PMODEBits::MMOD_ALPHA_ALP;
-				insert_label(cmd, "Anti-blur, force layer 0");
-			}
-			else if (alternative_sampling && priv.display1.DY == priv.display2.DY)
-			{
-				if (priv.dispfb1.DBY + 1 == priv.dispfb2.DBY)
-				{
-					EN2 = false;
-					ALP = 0xff;
-					MMOD = PMODEBits::MMOD_ALPHA_ALP;
-					insert_label(cmd, "Anti-blur, force layer 0");
-				}
-				else if (priv.dispfb1.DBY == priv.dispfb2.DBY + 1)
-				{
-					EN1 = false;
-					SLBG = PMODEBits::SLBG_ALPHA_BLEND_CIRCUIT2;
-					insert_label(cmd, "Anti-blur, force layer 1");
-				}
-			}
-			else if (alternative_sampling && priv.dispfb1.DBY == priv.dispfb2.DBY)
-			{
-				if (priv.display1.DY + 1 == priv.display2.DY)
-				{
-					EN2 = false;
-					ALP = 0xff;
-					MMOD = PMODEBits::MMOD_ALPHA_ALP;
-					insert_label(cmd, "Anti-blur, force layer 0");
-				}
-				else if (priv.display1.DY == priv.display2.DY + 1)
-				{
-					EN1 = false;
-					SLBG = PMODEBits::SLBG_ALPHA_BLEND_CIRCUIT2;
-					insert_label(cmd, "Anti-blur, force layer 1");
-				}
-			}
-		}
-	}
 
 	if (EN1)
 	{
@@ -4643,13 +5114,10 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
 
 		if (image_info.width && image_info.height)
 		{
-			if (high_resolution_scanout)
-			{
-				image_info.width *= 2;
-				image_info.height *= 2;
-			}
-			circuit1 = device->create_image(image_info);
-			sample_crtc_circuit(cmd, *circuit1, priv.dispfb1, rect, super_samples, promoted1);
+			image_info.width <<= scanout_scale_log2;
+			image_info.height <<= scanout_scale_log2;
+			circuit1 = acquire_circuit(cmd, 0, image_info, priv.dispfb1, priv.display1, rect, setup,
+			                           promoted1, info.latch_field);
 			device->set_name(*circuit1, "Circuit1");
 		}
 
@@ -4701,13 +5169,10 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
 
 		if (image_info.width && image_info.height)
 		{
-			if (high_resolution_scanout)
-			{
-				image_info.width *= 2;
-				image_info.height *= 2;
-			}
-			circuit2 = device->create_image(image_info);
-			sample_crtc_circuit(cmd, *circuit2, priv.dispfb2, rect, super_samples, promoted2);
+			image_info.width <<= scanout_scale_log2;
+			image_info.height <<= scanout_scale_log2;
+			circuit2 = acquire_circuit(cmd, 1, image_info, priv.dispfb2, priv.display2, rect, setup,
+			                           promoted2, info.latch_field);
 			device->set_name(*circuit2, "Circuit2");
 		}
 
@@ -4763,11 +5228,8 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
 		uint32_t horiz_resolution1 = circuit2 ? circuit2->get_width() : 0;
 
 		// Need to do all the CRTC offset math in single sampled domain to avoid lots of confusing cases later.
-		if (high_resolution_scanout)
-		{
-			horiz_resolution0 >>= 1;
-			horiz_resolution1 >>= 1;
-		}
+		horiz_resolution0 >>= scanout_scale_log2;
+		horiz_resolution1 >>= scanout_scale_log2;
 
 		uint32_t magh1 = priv.display1.MAGH + 1;
 		uint32_t magh2 = priv.display2.MAGH + 1;
@@ -4801,6 +5263,7 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
 	result.mode_width = mode_width;
 	result.mode_height = mode_height;
 	result.high_resolution_scanout = high_resolution_scanout;
+	result.scanout_scale_log2 = scanout_scale_log2;
 	result.sampling_rate_mhz = sampling_rate_mhz;
 
 	if (info.raw_circuit_scanout &&
@@ -4811,11 +5274,8 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
 		auto effective_mode_width = mode_width;
 		auto effective_mode_height = mode_height;
 
-		if (high_resolution_scanout)
-		{
-			effective_mode_width *= 2;
-			effective_mode_height *= 2;
-		}
+		effective_mode_width <<= scanout_scale_log2;
+		effective_mode_height <<= scanout_scale_log2;
 
 		bool is_raw_circuit1 =
 				circuit1 && !circuit2 && MMOD == PMODEBits::MMOD_ALPHA_ALP && ALP == 0xff &&
@@ -4837,8 +5297,8 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
 			                  VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
 			                  info.dst_stage, info.dst_access);
 
-			result.internal_width = result.image->get_width() >> int(high_resolution_scanout);
-			result.internal_height = result.image->get_height() >> int(high_resolution_scanout);
+			result.internal_width = result.image->get_width() >> scanout_scale_log2;
+			result.internal_height = result.image->get_height() >> scanout_scale_log2;
 			result.double_strike = double_strike;
 
 			flush_submit(0);
@@ -4848,13 +5308,15 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
 
 	result.internal_width = mode_width;
 	result.internal_height = mode_height;
-	image_info.width = mode_width << int(high_resolution_scanout);
-	image_info.height = mode_height << int(high_resolution_scanout);
+	image_info.width = mode_width << scanout_scale_log2;
+	image_info.height = mode_height << scanout_scale_log2;
+
+	uint32_t field_shift = scanout_scale_log2 ? (1u << (scanout_scale_log2 - 1)) : 0;
 
 	if (field_aware_rendering)
 	{
 		// Avoid a one line flicker due to field rendering.
-		image_info.height--;
+		image_info.height -= field_shift;
 	}
 
 	auto merged = device->create_image(image_info);
@@ -4920,13 +5382,15 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
 
 			if (high_resolution_scanout)
 			{
-				vp.x *= 2.0f;
-				vp.y *= 2.0f;
-				vp.width *= 2.0f;
-				vp.height *= 2.0f;
+				float scale = float(1u << scanout_scale_log2);
+
+				vp.x *= scale;
+				vp.y *= scale;
+				vp.width *= scale;
+				vp.height *= scale;
 
 				if (field_aware_rendering && !info.phase)
-					vp.y -= 1.0f;
+					vp.y -= float(field_shift);
 			}
 
 			cmd.set_viewport(vp);
@@ -4953,13 +5417,15 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
 
 			if (high_resolution_scanout)
 			{
-				vp.x *= 2.0f;
-				vp.y *= 2.0f;
-				vp.width *= 2.0f;
-				vp.height *= 2.0f;
+				float scale = float(1u << scanout_scale_log2);
+
+				vp.x *= scale;
+				vp.y *= scale;
+				vp.width *= scale;
+				vp.height *= scale;
 
 				if (field_aware_rendering && !info.phase)
-					vp.y -= 1.0f;
+					vp.y -= float(field_shift);
 			}
 
 			cmd.set_viewport(vp);

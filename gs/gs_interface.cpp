@@ -53,7 +53,8 @@ bool GSInterface::init(Vulkan::Device *device, const GSOptions &options)
 
 	set_super_sampling_rate(options.super_sampling,
 	                        options.ordered_super_sampling,
-	                        options.super_sampled_textures);
+	                        options.super_sampled_textures,
+	                        options.super_sampled_quads);
 
 	renderer.reserve_primitive_buffers(MaxPrimitivesPerFlush);
 	render_pass.positions = renderer.get_reserved_vertex_positions();
@@ -63,9 +64,12 @@ bool GSInterface::init(Vulkan::Device *device, const GSOptions &options)
 }
 
 void GSInterface::set_super_sampling_rate(SuperSampling super_sampling,
-                                          bool ordered_grid, bool super_sampled_textures_)
+                                          bool ordered_grid, bool super_sampled_textures_,
+                                          bool super_sampled_quads_)
 {
 	super_sampled_textures = super_sampled_textures_;
+	super_sampled_quads = super_sampled_quads_;
+	renderer.set_super_sampled_quads(super_sampled_quads_);
 	super_sampling = SuperSampling(std::min<uint32_t>(
 			uint32_t(super_sampling), uint32_t(renderer.get_max_supported_super_sampling())));
 
@@ -115,6 +119,11 @@ void GSInterface::set_super_sampling_rate(SuperSampling super_sampling,
 	}
 
 	renderer.invalidate_super_sampling_state(sampling_rate_x_log2, sampling_rate_y_log2);
+}
+
+void GSInterface::set_color_depth(ColorDepth mode)
+{
+	renderer.set_color_depth(mode);
 }
 
 static bool write_mask_is_16bit_channel_slice(uint32_t psm, uint32_t color_mask)
@@ -1722,14 +1731,11 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode, 
 					state_tracker.last_cpu_compatible_cache_TBP0 = UINT32_MAX;
 
 				// CPU upload is not possible if we hit SSAA texture path.
-				if (desc.samples == 1)
+				if (tracker.register_cached_texture(state_tracker.tex.page_rects, desc.rect.levels,
+				                                    csa_mask, render_pass.clut_instance,
+				                                    hasher.get(), image, desc.samples == 1) == PageTracker::UploadStrategy::CPU)
 				{
-					if (tracker.register_cached_texture(state_tracker.tex.page_rects, desc.rect.levels,
-														csa_mask, render_pass.clut_instance,
-														hasher.get(), image) == PageTracker::UploadStrategy::CPU)
-					{
-						renderer.promote_cached_texture_upload_cpu(state_tracker.tex.page_rects[0]);
-					}
+					renderer.promote_cached_texture_upload_cpu(state_tracker.tex.page_rects[0]);
 				}
 			}
 			else
@@ -4648,23 +4654,8 @@ ScanoutResult GSInterface::vsync(const VSyncInfo &info_)
 
 	const Vulkan::Image *promoted1 = nullptr;
 	const Vulkan::Image *promoted2 = nullptr;
-	if (priv_registers.pmode.EN1)
-	{
-		auto *promoted = find_promoted_backbuffer(priv_registers.dispfb1.FBP);
-		promoted1 = promoted ? promoted->img.get() : nullptr;
-	}
 
-	if (priv_registers.pmode.EN2)
-	{
-		auto *promoted = find_promoted_backbuffer(priv_registers.dispfb2.FBP);
-		promoted2 = promoted ? promoted->img.get() : nullptr;
-	}
-
-	// If the promoted buffer looks like it was downsampled from a full frame, we can patch away FFMD
-	// and avoid unnecessary deinterlacing, also avoids doing field-adaptive rendering by mistake,
-	// since the game is clearly not actually field rendered.
-	if ((promoted1 && promoted1->get_height() > 350) ||
-	    (promoted2 && promoted2->get_height() > 350))
+	if (find_scanout_promotions(promoted1, promoted2))
 	{
 		priv_registers.smode2.FFMD = 0;
 	}
@@ -4697,6 +4688,56 @@ ScanoutResult GSInterface::vsync(const VSyncInfo &info_)
 	// Restore FFMD state.
 	priv_registers.smode2.FFMD = ffmd;
 	return result;
+}
+
+bool GSInterface::find_scanout_promotions(const Vulkan::Image *&promoted1, const Vulkan::Image *&promoted2)
+{
+	promoted1 = nullptr;
+	promoted2 = nullptr;
+
+	if (priv_registers.pmode.EN1)
+	{
+		auto *promoted = find_promoted_backbuffer(priv_registers.dispfb1.FBP);
+
+		promoted1 = promoted ? promoted->img.get() : nullptr;
+	}
+
+	if (priv_registers.pmode.EN2)
+	{
+		auto *promoted = find_promoted_backbuffer(priv_registers.dispfb2.FBP);
+
+		promoted2 = promoted ? promoted->img.get() : nullptr;
+	}
+
+	return (promoted1 && promoted1->get_height() > 350) ||
+	       (promoted2 && promoted2->get_height() > 350);
+}
+
+void GSInterface::latch_scanout(const VSyncInfo &info_, uint64_t field, uint32_t beam_line)
+{
+	auto info = info_;
+	auto ffmd = priv_registers.smode2.FFMD;
+
+	if (state_tracker.has_complex_scanmsk_timeout)
+	{
+		info.force_progressive = false;
+	}
+
+	flush();
+
+	const Vulkan::Image *promoted1 = nullptr;
+	const Vulkan::Image *promoted2 = nullptr;
+
+	if (find_scanout_promotions(promoted1, promoted2))
+	{
+		priv_registers.smode2.FFMD = 0;
+	}
+
+	renderer.latch_scanout(priv_registers, info,
+	                       sampling_rate_x_log2, sampling_rate_y_log2,
+	                       promoted1, promoted2, field, beam_line);
+
+	priv_registers.smode2.FFMD = ffmd;
 }
 
 bool GSInterface::vsync_can_skip(const VSyncInfo &info) const
